@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using SentinelGuard;
 using Xunit;
@@ -139,6 +140,75 @@ namespace SentinelGuard.Tests
             // exception jusqu'à un dialogue d'approbation.
             Assert.Null(BinaryVerifier.ComputeSha256(missing, out var reason));
             Assert.False(string.IsNullOrEmpty(reason));
+        }
+
+        [Fact]
+        public void VerifyAuthenticode_RejectsUnsignedFile()
+        {
+            var path = WriteTempFile("contenu non signe"u8.ToArray());
+            try
+            {
+                Assert.False(BinaryVerifier.VerifyAuthenticode(path, out var reason));
+                Assert.False(string.IsNullOrEmpty(reason));
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        [Fact]
+        public void VerifyAuthenticode_RejectsMissingFile()
+        {
+            var missing = Path.Combine(Path.GetTempPath(), "bv-missing-" + Guid.NewGuid().ToString("N") + ".exe");
+            Assert.False(BinaryVerifier.VerifyAuthenticode(missing, out var reason));
+            Assert.False(string.IsNullOrEmpty(reason));
+        }
+
+        [Fact]
+        public void VerifyTrustedBinary_RejectsUnsignedFileWhenAuthenticodeRequired()
+        {
+            var content = "contenu non signe"u8.ToArray();
+            var path = WriteTempFile(content);
+            try
+            {
+                var hash = Convert.ToHexString(SHA256.HashData(content));
+                Assert.False(BinaryVerifier.VerifyTrustedBinary(path, hash, true, "", ""));
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        [Fact]
+        public void VerifyTrustedBinary_AcceptsUnsignedFileWhenSignatureNotRequired()
+        {
+            var content = "contenu non signe"u8.ToArray();
+            var path = WriteTempFile(content);
+            try
+            {
+                var hash = Convert.ToHexString(SHA256.HashData(content));
+                Assert.True(BinaryVerifier.VerifyTrustedBinary(path, hash, false, "", ""));
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        [Fact]
+        public void VerifyAuthenticode_AcceptsEmbeddedSignedBinary()
+        {
+            var candidates = new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "git.exe"),
+            };
+            var signed = candidates.FirstOrDefault(File.Exists);
+            if (signed is null) return;
+
+            Assert.True(BinaryVerifier.VerifyAuthenticode(signed, out var reason), reason);
         }
 
         private static string WriteTempFile(byte[] content)

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
@@ -11,6 +12,121 @@ namespace SentinelGuard
     /// </summary>
     public static class BinaryVerifier
     {
+        private const uint WTD_UI_NONE = 2;
+        private const uint WTD_REVOKE_WHOLECHAIN = 1;
+        private const uint WTD_CHOICE_FILE = 1;
+        private const uint WTD_STATEACTION_VERIFY = 1;
+        private const uint WTD_STATEACTION_CLOSE = 2;
+
+        private static readonly Guid WINTRUST_ACTION_GENERIC_VERIFY_V2 =
+            new("00aac56b-cd44-11d0-8cc2-00c04fc295ee");
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WinTrustFileInfo
+        {
+            public uint cbStruct;
+            [MarshalAs(UnmanagedType.LPWStr)] public string? pcwszFilePath;
+            public IntPtr hFile;
+            public IntPtr pgKnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WinTrustData
+        {
+            public uint cbStruct;
+            public IntPtr pPolicyCallbackData;
+            public IntPtr pSIPClientData;
+            public uint dwUIChoice;
+            public uint fdwRevocationChecks;
+            public uint dwUnionChoice;
+            public IntPtr pFile;
+            public uint dwStateAction;
+            public IntPtr hWVTStateData;
+            public IntPtr pwszURLReference;
+            public uint dwProvFlags;
+            public uint dwUIContext;
+            public IntPtr pSignatureSettings;
+        }
+
+        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern uint WinVerifyTrust(IntPtr hwnd, ref Guid pgActionID, IntPtr pWintrustData);
+
+        /// <summary>
+        /// Verifies the Authenticode signature over the file's content through
+        /// WinVerifyTrust (chain, trust and file digest), unlike
+        /// <see cref="X509Certificate.CreateFromSignedFile"/> which only extracts
+        /// the signer certificate without validating the signature.
+        /// </summary>
+        /// <param name="filePath">The PE file to verify.</param>
+        /// <param name="reason">On failure, a human-readable explanation; <see langword="null"/> on success.</param>
+        /// <returns><see langword="true"/> when the file carries a valid Authenticode signature.</returns>
+        public static bool VerifyAuthenticode(string filePath, out string? reason)
+        {
+            reason = null;
+
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            {
+                reason = $"Binaire introuvable : {filePath}";
+                return false;
+            }
+
+            var fileInfo = new WinTrustFileInfo
+            {
+                cbStruct = (uint)Marshal.SizeOf<WinTrustFileInfo>(),
+                pcwszFilePath = filePath,
+                hFile = IntPtr.Zero,
+                pgKnownSubject = IntPtr.Zero,
+            };
+            IntPtr pFile = Marshal.AllocCoTaskMem(Marshal.SizeOf<WinTrustFileInfo>());
+            IntPtr pData = Marshal.AllocCoTaskMem(Marshal.SizeOf<WinTrustData>());
+            try
+            {
+                Marshal.StructureToPtr(fileInfo, pFile, false);
+                var data = new WinTrustData
+                {
+                    cbStruct = (uint)Marshal.SizeOf<WinTrustData>(),
+                    pPolicyCallbackData = IntPtr.Zero,
+                    pSIPClientData = IntPtr.Zero,
+                    dwUIChoice = WTD_UI_NONE,
+                    fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN,
+                    dwUnionChoice = WTD_CHOICE_FILE,
+                    pFile = pFile,
+                    dwStateAction = WTD_STATEACTION_VERIFY,
+                    hWVTStateData = IntPtr.Zero,
+                    pwszURLReference = IntPtr.Zero,
+                    dwProvFlags = 0,
+                    dwUIContext = 0,
+                    pSignatureSettings = IntPtr.Zero,
+                };
+                Marshal.StructureToPtr(data, pData, false);
+
+                var action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+                uint result = WinVerifyTrust(IntPtr.Zero, ref action, pData);
+
+                data.dwStateAction = WTD_STATEACTION_CLOSE;
+                Marshal.StructureToPtr(data, pData, false);
+                WinVerifyTrust(IntPtr.Zero, ref action, pData);
+
+                if (result != 0)
+                {
+                    reason = $"Signature Authenticode invalide ou absente pour {filePath} (code 0x{result:X8}).";
+                    return false;
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = $"Erreur lors de la vérification Authenticode de {filePath} : {ex.Message}";
+                return false;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(pData);
+                Marshal.FreeCoTaskMem(pFile);
+            }
+        }
+
         /// <summary>
         /// Computes the SHA-256 of a file and compares it, case-insensitively,
         /// to <paramref name="expectedHashHex"/>.
@@ -159,37 +275,16 @@ namespace SentinelGuard
 
             if (!requireAuthenticode) return true;
 
+            if (!VerifyAuthenticode(filePath, out reason))
+            {
+                return false;
+            }
+
             try
             {
 #pragma warning disable SYSLIB0057
                 using var signerCert = new X509Certificate2(X509Certificate.CreateFromSignedFile(filePath));
 #pragma warning restore SYSLIB0057
-
-                using var chain = new X509Chain();
-                chain.ChainPolicy.RevocationMode = X509RevocationMode.Online;
-                chain.ChainPolicy.RevocationFlag = X509RevocationFlag.EntireChain;
-                chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(15);
-
-                if (!chain.Build(signerCert))
-                {
-                    reason = $"Certificate chain validation failed for {filePath}";
-                    return false;
-                }
-
-                foreach (var status in chain.ChainStatus)
-                {
-                    if (status.Status == X509ChainStatusFlags.Revoked
-                        || status.Status == X509ChainStatusFlags.RevocationStatusUnknown
-                        || status.Status == X509ChainStatusFlags.OfflineRevocation
-                        || status.Status == X509ChainStatusFlags.UntrustedRoot
-                        || status.Status == X509ChainStatusFlags.PartialChain
-                        || status.Status == X509ChainStatusFlags.NotTimeValid
-                        || status.Status == X509ChainStatusFlags.NotSignatureValid)
-                    {
-                        reason = $"Problematic chain status for {filePath}: {status.Status}";
-                        return false;
-                    }
-                }
 
                 if (!string.IsNullOrEmpty(expectedSignerThumbprint))
                 {
